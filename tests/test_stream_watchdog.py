@@ -218,3 +218,176 @@ def test_close_streams_tolerates_handle_removal(cert, monkeypatch):
         cam._ffmpeg_handles[i] = FakeHandle(pid=1)
     cam.close_streams()  # must not raise "dict changed size during iteration"
     assert cam._ffmpeg_handles == {}
+
+
+# --- macOS / non-/proc clock_sync stats-file fallback -----------------------
+
+
+def _make_minimal_flv(
+    payload: bytes = b"\x17\x01\x00\x00\x00\x00\x00\x00\x01\x65",
+) -> bytes:
+    """Build a valid FLV stream with 2 video tags for clock_sync tests."""
+    header = b"FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00"
+    size = len(payload)
+    tag_hdr = bytes([9, (size >> 16) & 0xFF, (size >> 8) & 0xFF, size & 0xFF])
+    tag1 = tag_hdr + b"\x00\x00\x00\x00\x00\x00\x00" + payload
+    prev1 = (11 + size).to_bytes(4, "big")
+    tag2 = tag_hdr + b"\x00\x00\x28\x00\x00\x00\x00" + payload
+    prev2 = (11 + size).to_bytes(4, "big")
+    return header + tag1 + prev1 + tag2 + prev2
+
+
+def test_clock_sync_writes_atomic_stats_file(tmp_path):
+    import subprocess
+    import sys
+
+    stats_file = tmp_path / "video1.bytes"
+    flv_in = _make_minimal_flv()
+    res = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "unifi.clock_sync",
+            "--write-timestamps",
+            "--stats-file",
+            str(stats_file),
+            "--stats-interval",
+            "0.0",
+        ],
+        input=flv_in,
+        capture_output=True,
+        check=True,
+    )
+    assert stats_file.exists()
+    reported = int(stats_file.read_text(encoding="ascii").strip())
+    assert reported == len(res.stdout)
+    assert reported > len(flv_in)
+    assert list(tmp_path.glob("*.tmp.*")) == []
+
+
+async def test_stats_file_fallback_when_proc_absent(cert, tmp_path, monkeypatch):
+    args = argparse.Namespace(
+        cert=str(cert),
+        source=["rtsp://cam/main"],
+        snapshot_url="http://cam/snap",
+        rtsp_transport="tcp",
+        hi_width=1920,
+        hi_height=1080,
+        ffmpeg_args="-c:v copy -c:a copy",
+    )
+    cam = RTSPCam(args, logging.getLogger("test"))
+    commands = []
+
+    class Process:
+        def __init__(self, command, **kwargs):
+            commands.append(command)
+            self.pid = 7777
+
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(cam, "_has_proc_io", lambda: False)
+    monkeypatch.setattr("unifi.cams.base.subprocess.check_output", lambda _: b"")
+    monkeypatch.setattr("unifi.cams.base.subprocess.Popen", Process)
+
+    await cam.start_video_stream("video1", "HI", ("127.0.0.1", 7550))
+    assert "--stats-file " in commands[0]
+    stats_path = cam._stream_stats_files["video1"]
+    assert stats_path.name == "video1.bytes"
+
+    # Before first flush, missing stats file reports 0 (catches startup hangs).
+    assert cam._stream_output_bytes("video1") == 0
+
+    # Once clock_sync writes bytes, _stream_output_bytes returns that count.
+    stats_path.write_text("123456\n", encoding="ascii")
+    assert cam._stream_output_bytes("video1") == 123456
+
+    # Cleanup removes the temp stats dir completely.
+    stats_dir = cam._stats_dir
+    monkeypatch.setattr(os, "getpgid", lambda pid: pid)
+    monkeypatch.setattr(os, "killpg", lambda pgid, sig: None)
+    await cam.close()
+    assert not stats_dir.exists()
+
+
+async def test_watchdog_restarts_when_stats_file_stops_growing(cert, monkeypatch):
+    args = argparse.Namespace(
+        cert=str(cert),
+        source=["rtsp://cam/main"],
+        snapshot_url="http://cam/snap",
+        rtsp_transport="tcp",
+        hi_width=1920,
+        hi_height=1080,
+    )
+    cam = RTSPCam(args, logging.getLogger("test"))
+    monkeypatch.setattr(cam, "_has_proc_io", lambda: False)
+
+    calls = {"stop": [], "start": []}
+
+    def fake_stop(idx):
+        calls["stop"].append(idx)
+        cam._ffmpeg_handles.pop(idx, None)
+        cam._stream_meta.pop(idx, None)
+
+    async def fake_start(idx, name, dest):
+        calls["start"].append(idx)
+        cam._ffmpeg_handles[idx] = FakeHandle(pid=8889)
+
+    monkeypatch.setattr(cam, "stop_video_stream", fake_stop)
+    monkeypatch.setattr(cam, "start_video_stream", fake_start)
+
+    stats_path = cam._stream_stats_path("video1")
+    cam._ffmpeg_handles["video1"] = FakeHandle(pid=8888)
+    cam._stream_meta["video1"] = ("HI", ("127.0.0.1", 7550))
+
+    progress = {}
+    stats_path.write_text("50000\n", encoding="ascii")
+    await cam._watchdog_tick(progress, now=0.0)
+    stats_path.write_text("100000\n", encoding="ascii")
+    await cam._watchdog_tick(progress, now=2.0)
+    assert calls["stop"] == []
+
+    # File stops growing at 100000 -> restart fires once the silence limit
+    # (counted from the last growth at now=2.0) has elapsed.
+    limit = cam.STREAM_SILENCE_LIMIT_SEC
+    await cam._watchdog_tick(progress, now=2.0 + limit - 1)
+    assert calls["stop"] == []
+    await cam._watchdog_tick(progress, now=2.0 + limit + 0.5)
+    assert calls["stop"] == ["video1"]
+    assert calls["start"] == ["video1"]
+
+    cam._remove_scratch_files()
+
+
+def test_stats_tempdir_isolated_inside_tmp_path(cert, tmp_path, monkeypatch):
+    args = argparse.Namespace(
+        cert=str(cert),
+        source=["rtsp://cam/main"],
+        snapshot_url="http://cam/snap",
+        rtsp_transport="tcp",
+        hi_width=1920,
+        hi_height=1080,
+    )
+    cam = RTSPCam(args, logging.getLogger("test"))
+    monkeypatch.setattr(cam, "_has_proc_io", lambda: False)
+    path = cam._stream_stats_path("video1")
+    assert path is not None
+    assert path.parent.parent == tmp_path
+    assert path.parent.name.startswith("unifi-cam-stats-")
+
+
+def test_linux_proc_path_omits_stats_file_arg(cert, monkeypatch):
+    args = argparse.Namespace(
+        cert=str(cert),
+        source=["rtsp://cam/main"],
+        snapshot_url="http://cam/snap",
+        rtsp_transport="tcp",
+        hi_width=1920,
+        hi_height=1080,
+    )
+    cam = RTSPCam(args, logging.getLogger("test"))
+    monkeypatch.setattr(cam, "_has_proc_io", lambda: True)
+    assert cam._clock_sync_stats_arg("video1") == ""
+    monkeypatch.setattr(cam, "_has_proc_io", lambda: False)
+    assert cam._clock_sync_stats_arg("video1").startswith(" --stats-file ")
+    cam._remove_scratch_files()

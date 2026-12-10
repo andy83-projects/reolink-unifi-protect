@@ -282,6 +282,8 @@ async def spawn(cam, monkeypatch):
         return "rtsp://192.0.2.10/main"
 
     cam.get_stream_source = source
+    # These tests pin the Linux command line (no --stats-file).
+    monkeypatch.setattr(cam, "_has_proc_io", lambda: True)
     monkeypatch.setattr("unifi.cams.base.subprocess.check_output", lambda _: b"")
     monkeypatch.setattr("unifi.cams.base.subprocess.Popen", Process)
     await cam.start_video_stream("video1", "HI", ("192.0.2.20", 7550))

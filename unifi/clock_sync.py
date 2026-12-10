@@ -3,13 +3,55 @@ Helper program to inject absolute wall clock time into FLV stream for recordings
 """
 
 import argparse
+import os
 import struct
 import sys
 import time
+from typing import Optional
 
 from flvlib3.astypes import FLVObject
 from flvlib3.primitives import make_ui8, make_ui32
 from flvlib3.tags import create_script_tag
+
+
+class StatsWriter:
+    """Atomically publish cumulative output bytes for the stream watchdog."""
+
+    def __init__(self, path: Optional[str], interval: float = 2.0):
+        self.path = path
+        self.interval = interval
+        self.total = 0
+        self._last_flush = 0.0
+        self._flushed_once = False
+
+    def add(self, count: int) -> None:
+        self.total += count
+
+    def maybe_flush(self, force: bool = False) -> None:
+        if not self.path:
+            return
+        now = time.monotonic()
+        if (
+            not force
+            and self._flushed_once
+            and (now - self._last_flush) < self.interval
+        ):
+            return
+        self._last_flush = now
+        self._flushed_once = True
+        tmp = f"{self.path}.tmp.{os.getpid()}"
+        try:
+            with open(tmp, "w", encoding="ascii") as f:
+                f.write(f"{self.total}\n")
+            os.replace(tmp, self.path)
+        except OSError:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+_stats = StatsWriter(None)
 
 
 def read_bytes(source, num_bytes):
@@ -27,6 +69,7 @@ def read_bytes(source, num_bytes):
 
 def write(data):
     sys.stdout.buffer.write(data)
+    _stats.add(len(data))
 
 
 def write_log(data):
@@ -148,6 +191,19 @@ class MediaClock:
 
 
 def main(args):
+    global _stats
+    _stats = StatsWriter(
+        getattr(args, "stats_file", None),
+        interval=getattr(args, "stats_interval", 2.0),
+    )
+    try:
+        _main(args)
+    finally:
+        if _stats.total > 0:
+            _stats.maybe_flush(force=True)
+
+
+def _main(args):
     global _audio_clock
     _audio_clock = int(getattr(args, "audio_clock", None) or DEFAULT_AUDIO_CLOCK)
     if not 0 < _audio_clock < 1 << 24:
@@ -280,6 +336,8 @@ def main(args):
             # ms in bursts again.
             sys.stdout.buffer.flush()
 
+        _stats.maybe_flush()
+
         # Write mpma tag
         i += 1
 
@@ -290,6 +348,18 @@ def parse_args():
         "--write-timestamps",
         action="store_true",
         help="Indicates we should write timestamp in between packets",
+    )
+    parser.add_argument(
+        "--stats-file",
+        default=None,
+        help="Optional path where cumulative output bytes are atomically "
+        "written (stall watchdog on platforms without /proc, e.g. macOS)",
+    )
+    parser.add_argument(
+        "--stats-interval",
+        default=2.0,
+        type=float,
+        help="Minimum seconds between --stats-file flushes (default 2.0)",
     )
     parser.add_argument(
         "--trailer-clock",
