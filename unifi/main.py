@@ -1,6 +1,8 @@
 import argparse
 import asyncio
 import logging
+import os
+import signal
 import sys
 from shutil import which
 
@@ -133,6 +135,14 @@ def parse_args():
         " Protect's update pushes across restarts (put it on a volume)",
     )
     parser.add_argument(
+        "--pgid-file",
+        default=os.environ.get("UNIFI_CAM_PGID_FILE") or None,
+        help="File listing the process groups of the running ffmpeg pipelines"
+        " (default: $UNIFI_CAM_PGID_FILE, else not written). A supervisor"
+        " such as launchd can use it to sweep pipelines left behind by a"
+        " killed proxy",
+    )
+    parser.add_argument(
         "--verbose", "-v", action="store_true", help="increase output verbosity"
     )
 
@@ -163,6 +173,34 @@ async def generate_token(args, logger):
         return None
     finally:
         await protect.close_session()
+
+
+def install_signal_handlers(loop, cam, core_task, logger) -> None:
+    """On SIGTERM/SIGINT, tear down every ffmpeg pipeline process group.
+
+    The pipelines run in their own sessions, so they would otherwise outlive
+    the proxy. A second signal escalates straight to SIGKILL.
+    """
+    triggered = False
+
+    def _handle(sig_num: int) -> None:
+        nonlocal triggered
+        sig_name = signal.Signals(sig_num).name
+        if not triggered:
+            triggered = True
+            logger.info(f"Received {sig_name}; shutting down cleanly")
+            cam._shutting_down = True
+            if not core_task.done():
+                core_task.cancel()
+        else:
+            logger.warning(f"Received second {sig_name}; sending SIGKILL")
+            cam.terminate_pipelines(timeout=0.0)
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, _handle, sig)
+        except (NotImplementedError, RuntimeError):
+            pass
 
 
 async def run():
@@ -202,7 +240,16 @@ async def run():
 
     cam = klass(args, logger)
     c = Core(args, cam, core_logger)
-    await c.run()
+    loop = asyncio.get_running_loop()
+    core_task = asyncio.create_task(c.run())
+    install_signal_handlers(loop, cam, core_task, core_logger)
+    try:
+        await core_task
+    except asyncio.CancelledError:
+        pass
+    finally:
+        cam.terminate_pipelines(timeout=3.0)
+        cam._remove_scratch_files()
 
 
 def main():

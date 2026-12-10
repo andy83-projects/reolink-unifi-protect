@@ -141,8 +141,11 @@ class UnifiCamBase(metaclass=ABCMeta):
         parser.add_argument(
             "--hw-backend",
             default="qsv",
-            choices=["qsv", "vaapi"],
-            help="Hardware backend: qsv for Intel (default), vaapi for AMD/Mesa",
+            choices=["qsv", "vaapi", "videotoolbox"],
+            help=(
+                "Hardware backend: qsv for Intel (default), vaapi for AMD/Mesa, "
+                "videotoolbox for Apple Silicon/macOS"
+            ),
         )
         parser.add_argument(
             "--vaapi-driver",
@@ -338,6 +341,11 @@ class UnifiCamBase(metaclass=ABCMeta):
         # Once per process: a wrong or unpinned libva driver otherwise shows
         # up only as transcoded channels respawn-looping. Logged, not fatal:
         # passthrough channels still record without the iGPU.
+        if self._hw_backend() == "videotoolbox":
+            # The self-test only knows VA-API/QSV; it would report a false
+            # failure on Apple Silicon.
+            self.logger.info("iGPU check skipped for videotoolbox backend")
+            return
         if not (
             getattr(self.args, "hw_transcode", False)
             or getattr(self.args, "lo_h265_transcode", False)
@@ -369,7 +377,60 @@ class UnifiCamBase(metaclass=ABCMeta):
             args += " -an"
         return args
 
+    @staticmethod
+    def _scale_bitrate(spec: str, factor: float) -> str:
+        """Scale an FFmpeg bitrate string (e.g. '1M' -> '1500k'); fall back to spec."""
+        m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([kKmMgG]?)\s*", str(spec))
+        if not m:
+            return str(spec)
+        val = float(m.group(1))
+        unit = m.group(2).lower()
+        mult = {"": 1, "k": 1_000, "m": 1_000_000, "g": 1_000_000_000}[unit]
+        scaled = round(val * mult * factor)
+        if scaled <= 0:
+            return str(spec)
+        if scaled % 1_000_000 == 0:
+            return f"{scaled // 1_000_000}M"
+        if scaled % 1_000 == 0:
+            return f"{scaled // 1_000}k"
+        return str(scaled)
+
     def _extra_ffmpeg_args(self, stream_index: str = "") -> str:
+        if self._hw_backend() == "videotoolbox":
+            # Frames stay on VideoToolbox surfaces (scale_vt) into the encoder.
+            # The bitstream filters stamp SPS/VPS VUI timing, which the
+            # VideoToolbox encoders do not write (H.264: tick_rate = 2x fps).
+            if self._lo_h265_transcoding(stream_index):
+                lo_fps = getattr(self.args, "lo_fps", None) or 30
+                bitrate = self.args.lo_transcode_bitrate
+                maxrate = self._scale_bitrate(bitrate, 1.5)
+                vf = (
+                    f'-vf "scale_vt={self.args.lo_width}:{self.args.lo_height}" '
+                    if getattr(self.args, "lo_scale", False)
+                    else ""
+                )
+                audio = getattr(self.args, "lo_audio_args", None) or "-c:a copy"
+                return (
+                    f"{vf}-c:v hevc_videotoolbox -realtime 1 -prio_speed 1"
+                    f" -allow_sw 0 -b:v {bitrate} -maxrate {maxrate} -bf 0"
+                    f" -g {lo_fps}"
+                    f" -bsf:v hevc_metadata=tick_rate={lo_fps}"
+                    f":num_ticks_poc_diff_one=1 {audio}"
+                )
+            if self._hw_transcoding(stream_index):
+                hi_fps = getattr(self.args, "hi_fps", None) or 30
+                bitrate = self.args.transcode_bitrate
+                maxrate = self._scale_bitrate(bitrate, 1.5)
+                return (
+                    f'-vf "scale_vt={self.args.transcode_width}'
+                    f':{self.args.transcode_height}"'
+                    " -c:v h264_videotoolbox -realtime 1 -prio_speed 1"
+                    f" -allow_sw 0 -b:v {bitrate} -maxrate {maxrate} -bf 0"
+                    f" -g {hi_fps}"
+                    f" -bsf:v h264_metadata=tick_rate={hi_fps * 2}"
+                    " -ar 16000 -ac 1 -codec:a aac -b:a 32k"
+                )
+            return self.args.ffmpeg_args
         if self._hw_backend() == "vaapi":
             if self._lo_h265_transcoding(stream_index):
                 # Keep the substream's size; normalize 10-bit input to the
@@ -899,6 +960,10 @@ class UnifiCamBase(metaclass=ABCMeta):
             self._motion_snapshot_file.unlink(missing_ok=True)
             self._motion_snapshot_file = None
         self._motion_snapshot = None
+        stats_dir = self.__dict__.pop("_stats_dir", None)
+        self.__dict__.pop("_stream_stats_files", None)
+        if stats_dir is not None:
+            shutil.rmtree(stats_dir, ignore_errors=True)
 
     # A camera dropping off Wi-Fi used to hang a snapshot fetch for aiohttp's
     # default 5 minutes, and the timeout then escaped as a non-ClientError.
@@ -1957,7 +2022,12 @@ class UnifiCamBase(metaclass=ABCMeta):
             stream_index
         ):
             device = shlex.quote(self.args.hw_device)
-            if self._hw_backend() == "vaapi":
+            if self._hw_backend() == "videotoolbox":
+                # No device argument: VideoToolbox picks the decoder itself.
+                prefix = (
+                    "-hwaccel videotoolbox -hwaccel_output_format videotoolbox_vld "
+                )
+            elif self._hw_backend() == "vaapi":
                 # Automatic decoder threading can exhaust FFmpeg 6 VA-API
                 # surface pools on workers with many CPUs. Decode on the GPU
                 # with one submission thread; QSV/passthrough stay unchanged.
@@ -1993,6 +2063,7 @@ class UnifiCamBase(metaclass=ABCMeta):
             hevc_filter = ""
             if self._emits_h265(stream_index):
                 hevc_filter = f"{sys.executable} -m unifi.hevc_flv | "
+            stats_arg = self._clock_sync_stats_arg(stream_index)
             cmd = (
                 "ffmpeg -nostdin -loglevel error -y"
                 f" {self.get_base_ffmpeg_args(stream_index)} -rtsp_transport"
@@ -2001,7 +2072,7 @@ class UnifiCamBase(metaclass=ABCMeta):
                 f" streamName={stream_name} -f flv - | {hevc_filter}{sys.executable} -m"
                 " unifi.clock_sync"
                 f" {'--write-timestamps' if self._needs_flv_timestamps else ''}"
-                f"{self._trailer_clock_arg()} | nc"
+                f"{stats_arg}{self._trailer_clock_arg()} | nc"
                 f" {destination[0]} {destination[1]}"
             )
 
@@ -2020,15 +2091,18 @@ class UnifiCamBase(metaclass=ABCMeta):
             environment = os.environ.copy()
             if driver:
                 environment["LIBVA_DRIVER_NAME"] = driver
-            self._ffmpeg_handles[stream_index] = subprocess.Popen(
+            handle = subprocess.Popen(
                 cmd,
                 stdout=subprocess.DEVNULL,
                 env=environment,
                 shell=True,
                 start_new_session=True,
             )
+            self._ffmpeg_handles[stream_index] = handle
+            self._record_pipeline_pgid(handle)
 
     def stop_video_stream(self, stream_index: str):
+        self._clear_stream_stats(stream_index)
         handle = self._ffmpeg_handles.pop(stream_index, None)
         self._stream_meta.pop(stream_index, None)
         if handle is None:
@@ -2041,6 +2115,161 @@ class UnifiCamBase(metaclass=ABCMeta):
                 handle.kill()
             except ProcessLookupError:
                 pass
+        if isinstance(handle.pid, int):
+            self.__dict__.get("_pipeline_pgids", set()).discard(handle.pid)
+        self._sync_pgid_file()
+
+    # --- pipeline process-group tracking ---------------------------------
+    # Pipelines run in their own sessions (start_new_session), so a killed
+    # proxy leaves them behind. Track their process groups in memory and,
+    # with --pgid-file, on disk so a supervisor can sweep leftovers.
+
+    def _pgid_file(self) -> Optional[Path]:
+        raw = (
+            getattr(self.args, "pgid_file", None)
+            or os.environ.get("UNIFI_CAM_PGID_FILE", "")
+        ).strip()
+        return Path(raw) if raw else None
+
+    def _record_pipeline_pgid(self, handle: subprocess.Popen) -> None:
+        pid = getattr(handle, "pid", None)
+        if not isinstance(pid, int) or pid <= 1:
+            return
+        try:
+            pgid = os.getpgid(pid)
+        except (ProcessLookupError, PermissionError, OSError):
+            pgid = pid
+        if pgid > 1:
+            self.__dict__.setdefault("_pipeline_pgids", set()).add(pgid)
+        self._sync_pgid_file()
+
+    def _sync_pgid_file(self) -> None:
+        path = self._pgid_file()
+        if path is None:
+            return
+        active: set[int] = set()
+        for h in self._ffmpeg_handles.values():
+            pid = getattr(h, "pid", None)
+            if isinstance(pid, int) and pid > 1 and h.poll() is None:
+                try:
+                    active.add(os.getpgid(pid))
+                except (ProcessLookupError, PermissionError, OSError):
+                    active.add(pid)
+        tracked = self.__dict__.get("_pipeline_pgids")
+        if tracked:
+            still_alive: set[int] = set()
+            for pgid in list(tracked):
+                if pgid in active:
+                    still_alive.add(pgid)
+                    continue
+                try:
+                    os.killpg(pgid, 0)
+                    still_alive.add(pgid)
+                    active.add(pgid)
+                except ProcessLookupError:
+                    pass
+                except PermissionError:
+                    still_alive.add(pgid)
+                    active.add(pgid)
+            tracked.clear()
+            tracked.update(still_alive)
+        if not active:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}")
+            payload = "".join(f"{pgid}\n" for pgid in sorted(active))
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, payload.encode("ascii"))
+            finally:
+                os.close(fd)
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+    def terminate_pipelines(self, timeout: float = 3.0) -> None:
+        """Stop every live pipeline group: SIGTERM, wait, then SIGKILL.
+
+        Idempotent. A call that arrives while another is still waiting, or
+        with timeout <= 0, escalates straight to SIGKILL.
+        """
+        in_progress: Optional[set[int]] = self.__dict__.get("_terminating_pgids")
+        if in_progress is not None:
+            for pgid in list(in_progress):
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+            return
+
+        handles = list(dict.fromkeys(self._ffmpeg_handles.values()))
+        pgids: set[int] = set()
+        for h in handles:
+            pid = getattr(h, "pid", None)
+            if isinstance(pid, int) and pid > 1:
+                try:
+                    pgids.add(os.getpgid(pid))
+                except (ProcessLookupError, PermissionError, OSError):
+                    pgids.add(pid)
+        for pgid in list(self.__dict__.get("_pipeline_pgids", ())):
+            if isinstance(pgid, int) and pgid > 1:
+                pgids.add(pgid)
+
+        self._ffmpeg_handles.clear()
+        self._stream_meta.clear()
+
+        if not pgids:
+            self.__dict__.get("_pipeline_pgids", set()).clear()
+            self._sync_pgid_file()
+            return
+
+        self._terminating_pgids = set(pgids)
+        try:
+            sig_first = signal.SIGKILL if timeout <= 0 else signal.SIGTERM
+            for pgid in list(pgids):
+                try:
+                    os.killpg(pgid, sig_first)
+                except (ProcessLookupError, PermissionError):
+                    pgids.discard(pgid)
+
+            if timeout > 0 and pgids:
+                deadline = time.monotonic() + timeout
+                while pgids and time.monotonic() < deadline:
+                    for h in handles:
+                        try:
+                            h.poll()  # reap exited shells
+                        except Exception:
+                            pass
+                    for pgid in list(pgids):
+                        try:
+                            os.killpg(pgid, 0)
+                        except ProcessLookupError:
+                            pgids.discard(pgid)
+                        except PermissionError:
+                            pass
+                    if not pgids:
+                        break
+                    time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+
+            for pgid in list(pgids):
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+            for h in handles:
+                try:
+                    h.poll()
+                except Exception:
+                    pass
+        finally:
+            self._terminating_pgids = None
+            self.__dict__.get("_pipeline_pgids", set()).clear()
+            self._sync_pgid_file()
 
     async def close(self):
         self.logger.info("Cleaning up instance")
@@ -2048,13 +2277,17 @@ class UnifiCamBase(metaclass=ABCMeta):
             self._watchdog_task.cancel()
             self._watchdog_task = None
         self._cancel_request_tasks()
-        await self.trigger_motion_stop()
-        self.close_streams()
+        if self.__dict__.get("_shutting_down", False):
+            self.terminate_pipelines(timeout=3.0)
+        else:
+            await self.trigger_motion_stop()
+            self.close_streams()
         self._remove_scratch_files()
 
     def close_streams(self):
         for stream in list(self._ffmpeg_handles):
             self.stop_video_stream(stream)
+        self._sync_pgid_file()
 
     # --- stream watchdog -------------------------------------------------
     # ffmpeg feeds Protect through a shell pipeline
@@ -2112,17 +2345,59 @@ class UnifiCamBase(metaclass=ABCMeta):
                 if meta:
                     await self.start_video_stream(stream_index, meta[0], meta[1])
 
+    @staticmethod
+    def _has_proc_io() -> bool:
+        return os.path.exists("/proc/self/io")
+
+    def _stream_stats_path(self, stream_index: str) -> Optional[Path]:
+        """Byte-counter file for clock_sync --stats-file; None where /proc works."""
+        if self._has_proc_io():
+            return None
+        stats_dir = self.__dict__.get("_stats_dir")
+        if stats_dir is None:
+            stats_dir = Path(tempfile.mkdtemp(prefix="unifi-cam-stats-"))
+            self._stats_dir = stats_dir
+        path = stats_dir / f"{stream_index}.bytes"
+        self.__dict__.setdefault("_stream_stats_files", {})[stream_index] = path
+        return path
+
+    def _clock_sync_stats_arg(self, stream_index: str) -> str:
+        path = self._stream_stats_path(stream_index)
+        if path is None:
+            return ""
+        path.unlink(missing_ok=True)
+        return f" --stats-file {shlex.quote(str(path))}"
+
+    def _clear_stream_stats(self, stream_index: str) -> None:
+        files = self.__dict__.get("_stream_stats_files")
+        if not files:
+            return
+        path = files.pop(stream_index, None)
+        if path is not None:
+            path.unlink(missing_ok=True)
+
     def _stream_output_bytes(self, stream_index: str) -> Optional[int]:
         """Total bytes written by the pipeline for a stream, or None.
 
-        Sums wchar across every descendant of the tracked shell (ffmpeg and
-        the nc/helper stages). A healthy stream advances this every second;
-        a stalled one flatlines. Returns None off Linux / without /proc so
-        the watchdog degrades to exit-detection only.
+        On Linux, sums wchar across every descendant of the tracked shell
+        (ffmpeg and the nc/helper stages) via /proc/<pid>/io. Off Linux (e.g.
+        macOS, which has no /proc), reads the cumulative byte counter that
+        unifi.clock_sync --stats-file keeps. A healthy stream advances this
+        every second; a stalled one flatlines.
         """
         handle = self._ffmpeg_handles.get(stream_index)
         if handle is None:
             return None
+        if not self._has_proc_io():
+            stats_path = self.__dict__.get("_stream_stats_files", {}).get(stream_index)
+            if stats_path is None:
+                return None
+            try:
+                return int(stats_path.read_text(encoding="ascii").strip())
+            except FileNotFoundError:
+                return 0
+            except (OSError, ValueError):
+                return None
         total = 0
         seen = False
         for pid in self._descendant_pids(handle.pid):

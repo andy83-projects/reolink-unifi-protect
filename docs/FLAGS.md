@@ -6,6 +6,7 @@ Every option of the `rtsp` source, generated from the argument parser. **New** m
 `--fw-version`, `--fw-build`, `--name`, `--ip`) are top-level and come before `rtsp`; see the README quickstart.
 `--fw-state-file <path>` (top-level too) saves the firmware version adopted from Protect's update pushes and reads it back at
 startup when it is newer than `--fw-version`, so a restart doesn't drop the camera back and re-trigger the update offer.
+`--pgid-file <path>` (top-level too, default `$UNIFI_CAM_PGID_FILE`, else off) lists the process groups of the running ffmpeg pipelines so a supervisor can sweep leftovers after a crash; see [Running on macOS](MACOS.md).
 
 ## Streams, codecs and transcoding
 
@@ -14,7 +15,7 @@ startup when it is newer than `--fw-version`, so a restart doesn't drop the came
 | `--ffmpeg-args`, `-f` | `-c:v copy -ar 32000 -ac 1 -codec:a aac -b:a 32k` |  | Transcoding args for `ffmpeg -i <src> <args> <dst>` |
 | `--rtsp-transport` | `tcp` |  | RTSP transport protocol used by stream |
 | `--hw-transcode` | off |  | Hardware-transcode the high stream to H.264 using --hw-backend |
-| `--hw-backend` | `qsv` | **New** | `qsv` for Intel, `vaapi` for AMD/Mesa; selecting a backend alone does not enable encoding. See [AMD GPU setup](AMD-VAAPI.md) |
+| `--hw-backend` | `qsv` | **New** | `qsv` for Intel, `vaapi` for AMD/Mesa, `videotoolbox` for Apple Silicon (needs an ffmpeg build with VideoToolbox, e.g. Homebrew; tested on an M4 Max with ffmpeg 9.0.2); selecting a backend alone does not enable encoding. See [AMD GPU setup](AMD-VAAPI.md) and [Running on macOS](MACOS.md) |
 | `--hw-device` | `/dev/dri/renderD128` |  | DRM render node for hardware transcoding |
 | `--transcode-width` | `2560` |  | Output width for --hw-transcode (height from --transcode-height) |
 | `--transcode-height` | `776` |  | Output height for --hw-transcode |

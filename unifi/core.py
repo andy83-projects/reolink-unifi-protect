@@ -1,9 +1,24 @@
 import asyncio
+import errno
 import ssl
 import uuid
 
 import backoff
 import websockets
+
+# Transient "network not up yet" errors from connect() that should be retried
+# with backoff instead of crashing the process (see Core.run). On macOS, a
+# launchd daemon can start before the network path to the NVR is ready.
+_RETRYABLE_CONNECT_ERRNOS = frozenset(
+    {
+        errno.ENETUNREACH,
+        errno.EHOSTDOWN,
+        errno.EHOSTUNREACH,
+        errno.ENETDOWN,
+        errno.ECONNRESET,
+        errno.ECONNABORTED,
+    }
+)
 
 
 class RetryableError(Exception):
@@ -77,8 +92,9 @@ class Core(object):
                 has_connected = True
             except websockets.exceptions.InvalidStatusCode as e:
                 if e.status_code == 403:
+                    # Never log the full adoption token (it is a credential).
                     self.logger.error(
-                        f"The token '{self.token}'"
+                        f"The token '{self.token[:4]}…'"
                         " is invalid. Please generate a new one and try again."
                     )
                 # Hitting rate-limiting
@@ -91,6 +107,15 @@ class Core(object):
             except ConnectionRefusedError:
                 self.logger.info(f"Connection to {self.host} refused.")
                 return True
+            except OSError as e:
+                # Network not there yet (e.g. a boot race on macOS): treat it
+                # like a timeout and retry. Anything else is a real error.
+                if e.errno in _RETRYABLE_CONNECT_ERRNOS:
+                    self.logger.info(
+                        f"Connection to {self.host} failed ({e.strerror});" " retrying."
+                    )
+                    return True
+                raise
 
             tasks = [
                 asyncio.create_task(self.cam._run(ws)),
