@@ -191,7 +191,7 @@ def test_reolink_subclass_honours_videotoolbox(stream, encoder):
         ("500000", "750k"),
         ("500001", "750002"),
         ("0M", "0M"),
-        ("unparseable", "unparseable"),
+        ("not-a-rate", "not-a-rate"),
     ],
 )
 def test_scale_bitrate_helper(raw, expected):

@@ -1,7 +1,6 @@
 """Tests for graceful SIGTERM pipeline teardown and PGID file tracking."""
 
 import argparse
-import asyncio
 import logging
 import os
 import signal
@@ -13,7 +12,6 @@ from pathlib import Path
 import pytest
 
 from unifi.cams.rtsp import RTSPCam
-from unifi.main import install_signal_handlers
 
 
 class FakeHandle:
